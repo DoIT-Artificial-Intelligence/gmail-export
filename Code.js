@@ -9,16 +9,13 @@ const CONFIG = {
 };
 
 /**
- * Initiates two Google Vault exports (Full and 28-day) in parallel,
- * polls for their completion, downloads the ZIPs, and saves the .mbox files to Drive.
+ * Main entry point: Initiates the exports and sets up the first trigger.
  */
-function exportMailboxAndSave() {
+function initiateExport() {
   const TOKEN = ScriptApp.getOAuthToken();
-  const mboxFolder = DriveApp.getFolderById(CONFIG.MBOX_FOLDER_ID);
-  
   const jobs = [
-    { type: "28day", status: "PENDING", exportId: null, completedExportData: null },
-    { type: "full",  status: "PENDING", exportId: null, completedExportData: null }
+    { type: "28day", status: "PENDING", exportId: null },
+    { type: "365day", status: "PENDING", exportId: null }
   ];
 
   try {
@@ -26,8 +23,10 @@ function exportMailboxAndSave() {
     const now = new Date();
     const twentyEightDaysAgo = new Date();
     twentyEightDaysAgo.setDate(now.getDate() - 28);
+    const threeSixtyFiveDaysAgo = new Date();
+    threeSixtyFiveDaysAgo.setDate(now.getDate() - 365);
 
-    // 1. Initiate Exports in Parallel
+    // 1. Initiate Exports
     jobs.forEach(job => {
       Logger.log(`Initiating ${job.type} export for User: ${CONFIG.TARGET_USER}...`);
       
@@ -44,6 +43,9 @@ function exportMailboxAndSave() {
 
       if (job.type === "28day") {
         payload.query.startTime = twentyEightDaysAgo.toISOString();
+        payload.query.endTime = now.toISOString();
+      } else if (job.type === "365day") {
+        payload.query.startTime = threeSixtyFiveDaysAgo.toISOString();
         payload.query.endTime = now.toISOString();
       }
 
@@ -65,122 +67,205 @@ function exportMailboxAndSave() {
       Logger.log(`${job.type} export initiated. Export ID: ${job.exportId}`);
     });
 
-    // 2. Poll for Completion (Parallel Check)
-    for (let i = 0; i < 30; i++) {
-      const allDone = jobs.every(j => j.status === "COMPLETED" || j.status === "FAILED");
-      if (allDone) break;
+    // 2. Save state to PropertiesService
+    const props = PropertiesService.getScriptProperties();
+    props.setProperty("EXPORT_JOBS", JSON.stringify(jobs));
+    props.setProperty("POLL_COUNT", "0");
 
-      Logger.log(`Waiting 2 minutes before check #${i + 1}...`);
-      Utilities.sleep(120000);
+    // 3. Setup first trigger (check in 2 minutes)
+    setupTrigger();
+    Logger.log("Initial exports triggered and status polling scheduled.");
 
-      jobs.forEach(job => {
-        if (job.status === "IN_PROGRESS") {
-          const statusUrl = `https://vault.googleapis.com/v1/matters/${CONFIG.MATTER_ID}/exports/${job.exportId}`;
-          const statusResponse = UrlFetchApp.fetch(statusUrl, {
-            method: "get",
-            headers: { Authorization: `Bearer ${TOKEN}` },
-            muteHttpExceptions: true
-          });
+  } catch (e) {
+    Logger.log("CRITICAL ERROR in initiateExport: " + e.message);
+  }
+}
 
-          job.completedExportData = JSON.parse(statusResponse.getContentText());
-          job.status = job.completedExportData.status;
-          Logger.log(`${job.type} Export Status: ${job.status}`);
-        }
+/**
+ * Polls for completion. Called by a time-based trigger.
+ */
+function pollExportStatus() {
+  const startTime = new Date().getTime();
+  const props = PropertiesService.getScriptProperties();
+  const jobsJson = props.getProperty("EXPORT_JOBS");
+  if (!jobsJson) {
+    Logger.log("No active jobs found in properties. Stopping polling.");
+    cleanupTriggers();
+    return;
+  }
+
+  let jobs = JSON.parse(jobsJson);
+  let pollCount = parseInt(props.getProperty("POLL_COUNT") || "0");
+  const TOKEN = ScriptApp.getOAuthToken();
+  const mboxFolder = DriveApp.getFolderById(CONFIG.MBOX_FOLDER_ID);
+
+  Logger.log(`Running poll check #${pollCount + 1}...`);
+
+  let anyChanged = false;
+  let allFinished = true;
+
+  for (let i = 0; i < jobs.length; i++) {
+    let job = jobs[i];
+
+    if (job.status === "IN_PROGRESS") {
+      const statusUrl = `https://vault.googleapis.com/v1/matters/${CONFIG.MATTER_ID}/exports/${job.exportId}`;
+      const statusResponse = UrlFetchApp.fetch(statusUrl, {
+        method: "get",
+        headers: { Authorization: `Bearer ${TOKEN}` },
+        muteHttpExceptions: true
       });
-    }
 
-    // 3. Process Completed Jobs
-    jobs.forEach(job => {
-      if (job.status !== "COMPLETED") {
-        Logger.log(`WARNING: Job ${job.type} did not complete (Status: ${job.status}). Skipping download.`);
+      const completedExportData = JSON.parse(statusResponse.getContentText());
+      job.status = completedExportData.status;
+      Logger.log(`${job.type} Export Status: ${job.status}`);
+
+      if (job.status === "COMPLETED") {
+        anyChanged = true;
+        processCompletedJob(job, completedExportData, mboxFolder, TOKEN);
+        // If it switched to TRANSFERRING, we might want to start it now
+        if (job.status === "TRANSFERRING") {
+          allFinished = false;
+          if (!isNearingTimeout(startTime)) {
+            const finished = continueTransfer(job, TOKEN, startTime);
+            if (finished) job.status = "COMPLETED_TRANSFERRED";
+          }
+        }
+      } else if (job.status === "FAILED") {
+        anyChanged = true;
+        Logger.log(`ERROR: ${job.type} export failed.`);
+      } else {
+        allFinished = false;
+      }
+    } else if (job.status === "TRANSFERRING") {
+      allFinished = false;
+      Logger.log(`Resuming transfer for ${job.type} export...`);
+      const finished = continueTransfer(job, TOKEN, startTime);
+      anyChanged = true;
+      if (finished) {
+        job.status = "COMPLETED_TRANSFERRED";
+      }
+      if (isNearingTimeout(startTime)) break;
+    } else if (job.status === "PENDING") {
+      allFinished = false;
+    } else if (job.status !== "COMPLETED_TRANSFERRED" && job.status !== "FAILED" && job.status !== "COMPLETED") {
+      // Any other unexpected state
+      allFinished = false;
+    }
+  }
+
+  if (anyChanged) {
+    props.setProperty("EXPORT_JOBS", JSON.stringify(jobs));
+  }
+
+  if (allFinished) {
+    Logger.log("All jobs finished. Cleaning up triggers.");
+    props.deleteProperty("EXPORT_JOBS");
+    props.deleteProperty("POLL_COUNT");
+    cleanupTriggers();
+  } else {
+    props.setProperty("POLL_COUNT", (pollCount + 1).toString());
+    // Ensure trigger remains for next check
+    setupTrigger();
+  }
+}
+
+/**
+ * Helper to process a single completed job.
+ */
+function processCompletedJob(job, completedExportData, mboxFolder, TOKEN) {
+  if (completedExportData.cloudStorageSink && completedExportData.cloudStorageSink.files) {
+    const files = completedExportData.cloudStorageSink.files;
+    Logger.log(`Processing files for ${job.type} export...`);
+
+    files.forEach(file => {
+      const bucket = file.bucketName;
+      const objectName = file.objectName;
+      const fileName = objectName.split('/').pop();
+
+      if (!fileName.toLowerCase().endsWith('.zip')) return;
+
+      Logger.log(`Checking file size for ${job.type}: ${fileName}`);
+      const downloadUrl = `https://storage.googleapis.com/storage/v1/b/${bucket}/o/${encodeURIComponent(objectName)}?alt=media`;
+      
+      const totalSize = getFileSize(downloadUrl, TOKEN);
+      const sizeInMB = (totalSize / (1024 * 1024)).toFixed(2);
+      Logger.log(`Total file size for ${job.type}: ${totalSize} bytes (${sizeInMB} MB)`);
+
+      const targetMboxName = `${CONFIG.TARGET_USER}_${job.type}.mbox`;
+      const targetZipName = `${CONFIG.TARGET_USER}_${job.type}_raw_export.zip`;
+
+      if (totalSize >= 50 * 1024 * 1024) {
+        Logger.log(`${job.type} export is large (${sizeInMB} MB). Setting up chunked transfer.`);
+        const existingZips = mboxFolder.getFilesByName(targetZipName);
+        while (existingZips.hasNext()) existingZips.next().setTrashed(true);
+        
+        const uploadUrl = initiateResumableUpload(targetZipName, mboxFolder.getId(), TOKEN);
+        job.status = "TRANSFERRING";
+        job.transferState = {
+          downloadUrl: downloadUrl,
+          uploadUrl: uploadUrl,
+          start: 0,
+          totalSize: totalSize,
+          targetFileName: targetZipName
+        };
         return;
       }
 
-      if (job.completedExportData.cloudStorageSink && job.completedExportData.cloudStorageSink.files) {
-        const files = job.completedExportData.cloudStorageSink.files;
-        Logger.log(`Processing files for ${job.type} export...`);
+      const downloadResp = UrlFetchApp.fetch(downloadUrl, {
+        method: "get",
+        headers: { Authorization: `Bearer ${TOKEN}` },
+        muteHttpExceptions: true
+      });
 
-        files.forEach(file => {
-          const bucket = file.bucketName;
-          const objectName = file.objectName;
-          const fileName = objectName.split('/').pop();
-
-          if (!fileName.toLowerCase().endsWith('.zip')) return;
-
-          Logger.log(`Checking file size for ${job.type}: ${fileName}`);
-          const downloadUrl = `https://storage.googleapis.com/storage/v1/b/${bucket}/o/${encodeURIComponent(objectName)}?alt=media`;
-          
-          const totalSize = getFileSize(downloadUrl, TOKEN);
-          const sizeInMB = (totalSize / (1024 * 1024)).toFixed(2);
-          Logger.log(`Total file size for ${job.type}: ${totalSize} bytes (${sizeInMB} MB)`);
-
-          const targetMboxName = `${CONFIG.TARGET_USER}_${job.type}.mbox`;
-          const targetZipName = `${CONFIG.TARGET_USER}_${job.type}_raw_export.zip`;
-
-          // If file is large (>= 50MB), use chunked transfer for ZIP and skip unzip
-          if (totalSize >= 50 * 1024 * 1024) {
-            Logger.log(`${job.type} export is large (${sizeInMB} MB). Using chunked transfer for ZIP.`);
-            
-            // Delete existing raw zip
-            const existingZips = mboxFolder.getFilesByName(targetZipName);
-            while (existingZips.hasNext()) existingZips.next().setTrashed(true);
-            
-            transferLargeFile(downloadUrl, targetZipName, mboxFolder, TOKEN, totalSize);
-            Logger.log(`SUCCESS: Saved ${targetZipName} via chunked transfer.`);
-            return;
-          }
-
-          // Small files: Download normally and try to unzip
-          const downloadResp = UrlFetchApp.fetch(downloadUrl, {
-            method: "get",
-            headers: { Authorization: `Bearer ${TOKEN}` },
-            muteHttpExceptions: true
-          });
-
-          if (downloadResp.getResponseCode() === 200) {
-            const zipBlob = downloadResp.getBlob();
-
-            try {
-              Logger.log(`Attempting to unzip ${job.type} export...`);
-              const unzippedBlobs = Utilities.unzip(zipBlob);
-              let mboxSaved = false;
-
-              unzippedBlobs.forEach(innerBlob => {
-                if (innerBlob.getName().toLowerCase().endsWith(".mbox")) {
-                  // Delete existing mbox file
-                  const existingFiles = mboxFolder.getFilesByName(targetMboxName);
-                  while (existingFiles.hasNext()) existingFiles.next().setTrashed(true);
-
-                  const savedFile = mboxFolder.createFile(innerBlob);
-                  savedFile.setName(targetMboxName);
-                  Logger.log(`SUCCESS: Saved ${targetMboxName} to Drive.`);
-                  mboxSaved = true;
-                }
-              });
-
-              if (!mboxSaved) Logger.log(`WARNING: No MBOX found in ${job.type} ZIP.`);
-
-            } catch (zipErr) {
-              Logger.log(`ERROR unzipping ${job.type} export: ${zipErr.message}. Falling back to ZIP save.`);
-              
-              // Delete existing raw zip
-              const existingZips = mboxFolder.getFilesByName(targetZipName);
-              while (existingZips.hasNext()) existingZips.next().setTrashed(true);
-
-              const savedZip = mboxFolder.createFile(zipBlob);
-              savedZip.setName(targetZipName);
-              Logger.log(`SUCCESS: Saved fallback ${targetZipName} to Drive.`);
+      if (downloadResp.getResponseCode() === 200) {
+        const zipBlob = downloadResp.getBlob();
+        try {
+          const unzippedBlobs = Utilities.unzip(zipBlob);
+          let mboxSaved = false;
+          unzippedBlobs.forEach(innerBlob => {
+            if (innerBlob.getName().toLowerCase().endsWith(".mbox")) {
+              const existingFiles = mboxFolder.getFilesByName(targetMboxName);
+              while (existingFiles.hasNext()) existingFiles.next().setTrashed(true);
+              const savedFile = mboxFolder.createFile(innerBlob);
+              savedFile.setName(targetMboxName);
+              Logger.log(`SUCCESS: Saved ${targetMboxName} to Drive.`);
+              mboxSaved = true;
             }
-          } else {
-            Logger.log(`ERROR downloading ${job.type} export: ${downloadResp.getContentText()}`);
-          }
-        });
+          });
+          if (!mboxSaved) Logger.log(`WARNING: No MBOX found in ${job.type} ZIP.`);
+        } catch (zipErr) {
+          Logger.log(`ERROR unzipping ${job.type}: ${zipErr.message}. Falling back to ZIP.`);
+          const existingZips = mboxFolder.getFilesByName(targetZipName);
+          while (existingZips.hasNext()) existingZips.next().setTrashed(true);
+          mboxFolder.createFile(zipBlob).setName(targetZipName);
+        }
       }
     });
-
-  } catch (e) {
-    Logger.log("CRITICAL ERROR: " + e.message);
   }
+}
+
+/**
+ * Manages the poll trigger to avoid duplicates.
+ */
+function setupTrigger() {
+  cleanupTriggers();
+  ScriptApp.newTrigger("pollExportStatus")
+    .timeBased()
+    .after(2 * 60 * 1000) // 2 minutes
+    .create();
+}
+
+function cleanupTriggers() {
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(t => {
+    if (t.getHandlerFunction() === "pollExportStatus") {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+}
+
+function exportMailboxAndSave() {
+  initiateExport();
 }
 
 /**
@@ -210,20 +295,15 @@ function getFileSize(url, token) {
 }
 
 /**
- * Transfers a large file from GCS to Google Drive using 10MB chunks.
+ * Initiates a resumable upload to Google Drive and returns the upload URL.
  */
-function transferLargeFile(downloadUrl, targetFileName, mboxFolder, token, totalSize) {
-  const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB
-  const folderId = mboxFolder.getId();
-
-  Logger.log(`Initiating resumable upload for ${targetFileName} (${totalSize} bytes)...`);
-
+function initiateResumableUpload(fileName, folderId, token) {
   const metadata = {
-    name: targetFileName,
+    name: fileName,
     parents: [folderId]
   };
 
-  const initResponse = UrlFetchApp.fetch(`https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true`, {
+  const response = UrlFetchApp.fetch(`https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true`, {
     method: "post",
     contentType: "application/json",
     headers: { Authorization: `Bearer ${token}` },
@@ -231,20 +311,32 @@ function transferLargeFile(downloadUrl, targetFileName, mboxFolder, token, total
     muteHttpExceptions: true
   });
 
-  if (initResponse.getResponseCode() !== 200) {
-    throw new Error(`Failed to initiate resumable upload: ${initResponse.getContentText()}`);
+  if (response.getResponseCode() !== 200) {
+    throw new Error(`Failed to initiate resumable upload: ${response.getContentText()}`);
   }
 
-  const uploadUrl = initResponse.getHeaders()["Location"] || initResponse.getHeaders()["location"];
+  return response.getHeaders()["Location"] || response.getHeaders()["location"];
+}
 
-  let start = 0;
-  while (start < totalSize) {
-    const end = Math.min(start + CHUNK_SIZE - 1, totalSize - 1);
-    const range = `bytes=${start}-${end}`;
+/**
+ * Continues a chunked transfer until completion or timeout.
+ */
+function continueTransfer(job, token, startTime) {
+  const state = job.transferState;
+  const CHUNK_SIZE = 5 * 1024 * 1024; // Reduced to 5MB to avoid bandwidth quota issues
 
-    Logger.log(`Streaming chunk ${range} for ${targetFileName}...`);
+  while (state.start < state.totalSize) {
+    if (isNearingTimeout(startTime)) {
+      Logger.log(`Timeout approaching. Saving progress at ${state.start} bytes for ${state.targetFileName}`);
+      return false; // Not finished
+    }
 
-    const chunkResp = UrlFetchApp.fetch(downloadUrl, {
+    const end = Math.min(state.start + CHUNK_SIZE - 1, state.totalSize - 1);
+    const range = `bytes=${state.start}-${end}`;
+
+    Logger.log(`Streaming chunk ${range} for ${state.targetFileName}...`);
+
+    const chunkResp = UrlFetchApp.fetch(state.downloadUrl, {
       method: "get",
       headers: { 
         Authorization: `Bearer ${token}`,
@@ -258,11 +350,11 @@ function transferLargeFile(downloadUrl, targetFileName, mboxFolder, token, total
     }
 
     const chunkBytes = chunkResp.getContent();
-    const uploadResp = UrlFetchApp.fetch(uploadUrl, {
+    const uploadResp = UrlFetchApp.fetch(state.uploadUrl, {
       method: "put",
       headers: {
         Authorization: `Bearer ${token}`,
-        "Content-Range": `bytes ${start}-${end}/${totalSize}`
+        "Content-Range": `bytes ${state.start}-${end}/${state.totalSize}`
       },
       payload: chunkBytes,
       muteHttpExceptions: true
@@ -272,8 +364,22 @@ function transferLargeFile(downloadUrl, targetFileName, mboxFolder, token, total
       throw new Error(`Failed to upload chunk ${range}: ${uploadResp.getContentText()}`);
     }
 
-    start += CHUNK_SIZE;
+    state.start += (end - state.start + 1); // Increment by actual bytes uploaded
+    
+    // Small delay between chunks to avoid "Bandwidth quota exceeded" errors
+    Utilities.sleep(1000); 
   }
 
-  Logger.log(`Successfully completed transfer of ${targetFileName}`);
+  Logger.log(`Successfully completed transfer of ${state.targetFileName}`);
+  return true; // Finished
+}
+
+/**
+ * Checks if the script is nearing its execution time limit.
+ */
+function isNearingTimeout(startTime) {
+  const elapsed = new Date().getTime() - startTime;
+  // Workspace limit is 30 mins.
+  const limit = 30 * 60 * 1000;
+  return elapsed > (limit - 60 * 1000); // 1 minute buffer
 }
